@@ -68,6 +68,50 @@ func TestKeys(t *testing.T) {
 	assert.Len(t, seen, 10)
 }
 
+func TestKeysPrefix(t *testing.T) {
+	for _, storeType := range []string{"", "radix"} {
+		c, err := New(8, storeType)
+		assert.NoError(t, err)
+		matches := [][]byte{[]byte("user:"), []byte("user:1"), []byte("user:2")}
+		binaryKey := []byte{0xff, 0, 1}
+		keys := append(matches, []byte("user"), []byte("other:user:"), binaryKey)
+		for _, key := range keys {
+			assert.NoError(t, c.Set(key, []byte("v"), 0))
+		}
+		assert.ElementsMatch(t, matches, c.KeysPrefix([]byte("user:")))
+		assert.ElementsMatch(t, [][]byte{binaryKey}, c.KeysPrefix([]byte{0xff, 0}))
+		assert.Empty(t, c.KeysPrefix([]byte("user:12")))
+		assert.ElementsMatch(t, keys, c.KeysPrefix(nil))
+		assert.ElementsMatch(t, keys, c.KeysPrefix([]byte{}))
+	}
+}
+
+func TestKeysPrefixIncludesExpiredUntilEviction(t *testing.T) {
+	for _, storeType := range []string{"", "radix"} {
+		c, err := New(8, storeType)
+		assert.NoError(t, err)
+		key := []byte("user:1")
+		assert.NoError(t, c.Set(key, []byte("v"), time.Nanosecond))
+		time.Sleep(time.Millisecond)
+		assert.Equal(t, [][]byte{key}, c.KeysPrefix([]byte("user:")))
+		_, err = c.Get(key)
+		assert.ErrorIs(t, err, ErrExpired)
+		assert.Empty(t, c.KeysPrefix([]byte("user:")))
+	}
+}
+
+func TestRadixRangePrefixStopsOnFalse(t *testing.T) {
+	store := NewRadix()
+	assert.NoError(t, store.Set("a", []byte("v")))
+	assert.NoError(t, store.Set("aa", []byte("v")))
+	calls := 0
+	store.(PrefixingStore).RangePrefix("a", func(string, []byte) bool {
+		calls++
+		return false
+	})
+	assert.Equal(t, 1, calls)
+}
+
 func TestStats(t *testing.T) {
 	c, err := New(4, "")
 	assert.NoError(t, err)
@@ -106,6 +150,7 @@ func TestAPIOnNilCache(t *testing.T) {
 	var c *Cache
 	assert.Equal(t, 0, c.Count())
 	assert.Nil(t, c.Keys())
+	assert.Nil(t, c.KeysPrefix([]byte("prefix")))
 	assert.NotPanics(t, func() { c.Flush() })
 	assert.Equal(t, Stats{}, c.Stats())
 	assert.NotPanics(t, func() {

@@ -2,17 +2,25 @@ package zzcache
 
 import (
 	"encoding/binary"
+	"strings"
 	"sync/atomic"
 	"time"
 )
 
 // RangingStore provides iteration over stored entries.
 // Stock stores implement it; a custom store without Range
-// supports Count, Keys, Flush and the cleanup janitor as no-ops.
+// supports Count, Keys, KeysPrefix, Flush and the cleanup janitor as no-ops.
 type RangingStore interface {
 	// Range calls fn for each stored entry until fn returns false.
 	// fn must not modify the store.
 	Range(fn func(key string, value []byte) bool)
+}
+
+// PrefixingStore optionally provides efficient prefix iteration.
+type PrefixingStore interface {
+	RangingStore
+	// RangePrefix follows the Range contract for keys starting with prefix.
+	RangePrefix(prefix string, fn func(key string, value []byte) bool)
 }
 
 // Stats provides the accumulated cache statistics.
@@ -39,12 +47,22 @@ func (c *Cache) Count() int {
 // Expired entries that were not evicted yet are included.
 // Returns nil for stores that do not support iteration.
 func (c *Cache) Keys() [][]byte {
+	return c.KeysPrefix(nil)
+}
+
+// KeysPrefix returns stored keys starting with prefix in no defined order.
+// Like Keys, it includes expired entries until eviction. An empty prefix
+// matches every key. Radix walks matching subtrees in each shard, while
+// the map and other RangingStores without RangePrefix require a full scan.
+// Returns nil for stores that do not support iteration.
+func (c *Cache) KeysPrefix(prefix []byte) [][]byte {
 	if c == nil {
 		return nil
 	}
+	p := string(prefix)
 	var out [][]byte
 	for _, s := range c.shards {
-		out = append(out, s.keys()...)
+		out = append(out, s.keys(p)...)
 	}
 	return out
 }
@@ -114,18 +132,30 @@ func (s *shard) count() int {
 	return n
 }
 
-func (s *shard) keys() [][]byte {
+func (s *shard) keys(prefix string) [][]byte {
 	rs, ok := s.store.(RangingStore)
 	if !ok {
 		return nil
 	}
 	var out [][]byte
-	s.mu.RLock()
-	rs.Range(func(key string, value []byte) bool {
+	collect := func(key string, _ []byte) bool {
 		out = append(out, []byte(key))
 		return true
-	})
-	s.mu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if prefix == "" {
+		rs.Range(collect)
+	} else if ps, ok := rs.(PrefixingStore); ok {
+		ps.RangePrefix(prefix, collect)
+	} else {
+		rs.Range(func(key string, value []byte) bool {
+			if strings.HasPrefix(key, prefix) {
+				return collect(key, value)
+			}
+			return true
+		})
+	}
 	return out
 }
 

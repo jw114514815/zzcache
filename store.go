@@ -94,11 +94,14 @@ func (r *Radix) Delete(key string) error {
 
 // Range calls fn for each entry until fn returns false.
 // fn must not call back into the same Radix.
-//
-// Note: go-radix Walk uses inverted semantics (true stops the
-// walk), so the callback is inverted here.
 func (r *Radix) Range(fn func(key string, value []byte) bool) {
-	r.tree.Walk(func(k string, v interface{}) bool {
+	r.RangePrefix("", fn)
+}
+
+// RangePrefix is like Range but visits only keys starting with prefix.
+func (r *Radix) RangePrefix(prefix string, fn func(key string, value []byte) bool) {
+	r.tree.WalkPrefix(prefix, func(k string, v interface{}) bool {
+		// go-radix stops when the callback returns true.
 		return !fn(k, v.([]byte))
 	})
 }

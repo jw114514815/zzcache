@@ -18,7 +18,7 @@ entries are evicted on read and optionally by a background janitor.
 - Expired entry eviction on read + optional background janitor
 - Pluggable stores: default Go map, `radix` (prefix-friendly tree), custom via the `Store` interface
 - Sentinel errors (`ErrNotFound`, `ErrExpired`, ...) for `errors.Is`
-- `Count`, `Keys`, `Flush`, `Stats` (hits/misses)
+- `Count`, `Keys`, `KeysPrefix`, `Flush`, `Stats` (hits/misses)
 - Race-detector clean; no external runtime dependencies except `go-radix`
 
 ## Installation
@@ -83,6 +83,7 @@ c, err := zzcache.New(512, "radix")
 | `Delete(key []byte) error` | Remove an entry; deleting a missing key is not an error |
 | `Count() int` | Number of stored entries |
 | `Keys() [][]byte` | Stored keys (order not defined) |
+| `KeysPrefix(prefix []byte) [][]byte` | Stored keys starting with a byte prefix, in any order |
 | `Flush()` | Remove all entries |
 | `Stats() Stats` | Accumulated `Hits` / `Misses` |
 | `StartCleanup(interval time.Duration) (stop func())` | Start a background janitor evicting expired entries |
@@ -90,8 +91,13 @@ c, err := zzcache.New(512, "radix")
 Values are copied on `Set` and on `Get`: mutating a slice after `Set` or after
 `Get` never corrupts the cache or other readers.
 
-Keys are limited to 64 KB. A custom store can be built on the `Store` interface;
-stores without `Range` support degrade `Count`/`Keys`/`Flush`/janitor to no-ops.
+`c.KeysPrefix([]byte("user:"))` walks the matching subtree in each radix shard.
+The map store scans all entries. An empty prefix matches all keys. Both `Keys`
+and `KeysPrefix` include expired entries until they are evicted.
+
+Keys are limited to 64 KB. Custom stores can implement `PrefixingStore` to avoid
+scanning all entries with `Range`. Without `Range`, `Count`/`Keys`/`KeysPrefix`/`Flush`
+and the janitor are no-ops.
 
 ## Benchmarks
 
