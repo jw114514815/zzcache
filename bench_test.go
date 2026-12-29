@@ -4,9 +4,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+const benchWorkerKeyRange = 10000
+
+func benchWorkerKey(prefix string, workerID uint64, i int) []byte {
+	n := workerID*benchWorkerKeyRange + uint64(i%benchWorkerKeyRange)
+	return []byte(prefix + strconv.FormatUint(n, 10))
+}
+
+func reportEvictionsPerOp(b *testing.B, c *Cache, before uint64) {
+	b.Helper()
+	b.StopTimer()
+	evictions := c.Stats().Evictions - before
+	b.ReportMetric(float64(evictions)/float64(b.N), "evictions/op")
+}
 
 func benchKey(i int) []byte {
 	return []byte("key-" + strconv.Itoa(i%10000))
@@ -143,5 +158,130 @@ func BenchmarkTypedRoundTrip(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+	})
+}
+
+func BenchmarkSetEviction(b *testing.B) {
+	c, err := NewWithOptions(Options{
+		Shards:         64,
+		MaxEntries:     1024,
+		EvictionPolicy: EvictionLRU,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := benchValue()
+	b.ReportAllocs()
+	before := c.Stats().Evictions
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := c.Set(benchKey(i), val, time.Hour); err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportEvictionsPerOp(b, c, before)
+}
+
+func BenchmarkSetEvictionParallel(b *testing.B) {
+	c, err := NewWithOptions(Options{
+		Shards:         64,
+		MaxEntries:     1024,
+		EvictionPolicy: EvictionLRU,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := benchValue()
+	var nextWorker uint64
+	b.ReportAllocs()
+	before := c.Stats().Evictions
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		workerID := atomic.AddUint64(&nextWorker, 1) - 1
+		i := 0
+		for pb.Next() {
+			if err := c.Set(benchWorkerKey("key-", workerID, i), val, time.Hour); err != nil {
+				b.Fatal(err)
+			}
+			i++
+		}
+	})
+	reportEvictionsPerOp(b, c, before)
+}
+
+func BenchmarkHotSetLRU(b *testing.B) {
+	const hotKeys = 512
+	val := benchValue()
+
+	b.Run("seq", func(b *testing.B) {
+		c, err := NewWithOptions(Options{
+			Shards:         64,
+			MaxEntries:     1024,
+			EvictionPolicy: EvictionLRU,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < hotKeys; i++ {
+			if err := c.Set([]byte("hot-"+strconv.Itoa(i)), val, time.Hour); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		before := c.Stats().Evictions
+		b.ResetTimer()
+		coldIdx := 0
+		for i := 0; i < b.N; i++ {
+			if i%5 == 0 {
+				key := benchWorkerKey("cold-", 0, coldIdx)
+				coldIdx++
+				if err := c.Set(key, val, time.Hour); err != nil {
+					b.Fatal(err)
+				}
+			} else {
+				key := []byte("hot-" + strconv.Itoa(i%hotKeys))
+				_, _ = c.Get(key)
+			}
+		}
+		reportEvictionsPerOp(b, c, before)
+	})
+
+	b.Run("parallel", func(b *testing.B) {
+		c, err := NewWithOptions(Options{
+			Shards:         64,
+			MaxEntries:     1024,
+			EvictionPolicy: EvictionLRU,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < hotKeys; i++ {
+			if err := c.Set([]byte("hot-"+strconv.Itoa(i)), val, time.Hour); err != nil {
+				b.Fatal(err)
+			}
+		}
+		var nextWorker uint64
+		b.ReportAllocs()
+		before := c.Stats().Evictions
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			workerID := atomic.AddUint64(&nextWorker, 1) - 1
+			i := 0
+			coldIdx := 0
+			for pb.Next() {
+				if i%5 == 0 {
+					key := benchWorkerKey("cold-", workerID, coldIdx)
+					coldIdx++
+					if err := c.Set(key, val, time.Hour); err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					key := []byte("hot-" + strconv.Itoa(i%hotKeys))
+					_, _ = c.Get(key)
+				}
+				i++
+			}
+		})
+		reportEvictionsPerOp(b, c, before)
 	})
 }
